@@ -1,0 +1,833 @@
+# Ludwig Baldaszti / 08_2026
+
+################################################################################
+# This script is for calculating the overlap in the ranges of species within  
+# the highest 10 %  across different samples
+
+
+################################################################################
+### SETUP AND DATA IMPORT
+
+
+args <- commandArgs(trailingOnly = TRUE)
+my_species <-  gsub("[^0-9]", "", args[1])
+task_id <- gsub("[^0-9]", "", args[2])
+
+print(args)
+
+
+#print(my_species)
+
+#sink_file_err <- file(paste0("../sdm_logs/pnp_dr_rangebagging",my_species,"_", task_id,"_err.log"), open = "wt")
+#sink(sink_file_err, type = "message")
+
+#sink_file_out <- file(paste0("../sdm_logs/pnp_dr_rangebagging",my_species,"_", task_id,"_out.log"), open = "wt")
+#sink(sink_file_out, type = "output")
+
+
+
+library(data.table)
+library(sf)
+library(geodata)  # downloading data and maps
+library(fuzzySim)  # cleaning and gridding data
+library(tidyterra)
+library(terra)
+library(patchwork)
+library(colorspace)
+library(blockCV)
+library(tidysdm)
+library(flexsdm)
+library(S4DM)
+library(ecospat)
+
+
+setwd("/exports/csce/eddie/geos/groups/subsampling_sdm_gbif/scripts/") 
+
+
+start <- Sys.time()
+getwd()
+
+
+source("s4dm_model.R")
+source("pooled_modeval_ecospat.R")
+
+
+scale_to_01 <- function(x) {
+  return((x - min(x, na.rm = T)) / (max(x, na.rm = T) - min(x, na.rm = T)))
+}
+
+removing_patches <- function(pred_pres, study_area, algorithm) {
+  
+  if(algorithm == "flexsdm") {
+    
+    
+    patch_pres <-  pred_pres
+    
+    patch_raster <- terra::patches(patch_pres, directions = 8)
+    
+    extract_in_polygon <- terra::extract(patch_raster, study_area, cell = T, touches = T) 
+    
+    patches_inside <- as.vector(na.omit(unique(extract_in_polygon$patches)))
+    
+    vals <- values(patch_raster)
+    
+    patches_inside_index <- which(vals %in% patches_inside)
+    
+    vals[!is.na(vals)] <- 0
+    
+    vals[patches_inside_index] <- 1
+    
+    vals[is.nan(vals)] <- NA
+    
+    values(patch_pres) <- vals
+    
+    names(patch_pres) <- "prediction"
+    
+    print(unique(vals))
+    
+    
+    return((patch_pres))
+    
+  }
+  
+  if(algorithm == "tidysdm") {
+    patch_pres <-  pred_pres
+    
+    vals_rast <- values(patch_pres)
+    
+    if(is.factor(patch_pres)) {
+      
+      lvl <- as.data.frame(levels(patch_pres)) 
+      #vals_no <- vals_rast[!is.na(vals_rast)]
+      vals_rast[vals_rast ==     lvl[lvl$class == "presence", ]$id] <- 1
+      unique(vals_rast)
+      vals_rast[vals_rast ==     lvl[lvl$class == "background", ]$id] <- NA
+      unique(vals_rast)
+      
+      values(patch_pres) <- vals_rast
+    }
+    
+    
+    values(patch_pres) <- as.integer(values(patch_pres))
+    
+    patch_raster <- terra::patches(patch_pres, directions = 8)
+    
+    extract_in_polygon <- terra::extract(patch_raster, study_area, cell = T, touches = T) 
+    
+    patches_inside <- as.vector(na.omit(unique(extract_in_polygon$patches)))
+    
+    vals <- values(patch_raster)
+    
+    patches_inside_index <- which(vals %in% patches_inside)
+    
+    
+    vals[!is.na(vals)] <- 0
+    unique(vals)
+    
+    vals[patches_inside_index] <- 1
+    
+    unique(vals)
+    
+    vals[is.nan(vals)] <- NA
+    
+    
+    
+    values(patch_pres) <- vals
+    names(patch_pres) <- "prediction"
+    
+    print(unique(vals))
+    
+    return((patch_pres)) 
+  }
+  
+}
+
+
+
+
+
+### import and adjust environmental data ###
+
+climate <- terra::rast("../data/10km2_modelling/climate_stack_10km2.tif")
+climate
+soil <- terra::rast("../data/10km2_modelling/soil_stack_10km2.tif")
+soil
+terrain <- terra::rast("../data/10km2_modelling/terrain_stack_10km2.tif")
+terrain
+
+layers <- c(climate, soil, terrain)
+
+
+
+
+crs_proj <- crs(climate)
+
+# collection bias 
+bias_background_raster <- terra::rast("../data/10km2_modelling/collection_bias_10km2.tif")
+
+
+
+
+countries <- st_read(dsn ="../data/tdwg_level3/") %>% 
+  as( "Spatial") %>% 
+  vect()  %>% 
+  project(crs_proj)
+
+
+
+dataset_dir <- "/exports/eddie/scratch/s2117440/pop_6000_adp/"
+species_dir <- "/exports/csce/eddie/geos/groups/subsampling_sdm_gbif/populations/pop_6000_adp/"
+
+
+dataset <- sub(".*/([^/]*)/[^/]*$", "\\1", dataset_dir)
+
+
+output_data_folder <-  paste0(dataset_dir, "output_pnp/")
+if (!file.exists(output_data_folder)) dir.create(output_data_folder) 
+
+output_data_folder_map <-  paste0( output_data_folder, "/map/")
+if (!file.exists(output_data_folder_map)) dir.create(output_data_folder_map) 
+
+output_data_folder_pred <-  paste0(output_data_folder,  "/pred/")
+if (!file.exists(output_data_folder_pred)) dir.create(output_data_folder_pred) 
+
+output_data_folder_eval <-  paste0(output_data_folder, "/eval/")
+if (!file.exists(output_data_folder_eval)) dir.create(output_data_folder_eval)
+
+#output_data_folder_msdm <-  paste0(output_data_folder, "/msdm/")
+
+
+################################################################################
+### IMPORT SPECIES OCCURRENCE DATA 
+
+my_presences <- fread(paste0(species_dir, my_species, ".txt")) 
+my_presences_csv <- fread(paste0(species_dir, my_species, ".txt")) 
+
+
+presences <- terra::vect(my_presences, geom = c("lon", "lat"), keepgeom = TRUE, crs = "EPSG:4326") %>% 
+  project(crs_proj)
+
+
+presences_sf <- presences %>% 
+  st_as_sf() %>% 
+  mutate(x = st_coordinates(.)[,1], 
+         y = st_coordinates(.)[,2])
+
+str(presences_sf)
+
+taxa <- unique(presences_sf$taxon_name)
+
+
+################################################################################
+### CHOOSING STUDY REGION BASED ON WCVP DISTRIBUTION 
+
+
+
+plants_full <- fread("../data/wcvp/wcvp_accepted_merged.txt") 
+dist_native <- fread("../data/wcvp/dist_native.txt")
+
+# get plant_name_id for species 
+my_sp_wcvp <- plants_full %>% 
+  dplyr::filter(plant_name_id == my_species)
+
+# get distribution data 
+my_sp_wcvp_dist <- dist_native %>% 
+  dplyr::filter(plant_name_id %in% my_sp_wcvp$plant_name_id)
+
+
+# subset all botanical countries to study region
+study_region <- subset(countries, LEVEL3_COD %in%  my_sp_wcvp_dist$area_code_l3, NSE=TRUE)
+
+
+countries_sf <- 
+  countries %>% 
+  st_as_sf() 
+
+study_region_sf <- 
+  study_region %>% 
+  st_as_sf()
+
+# enlargen study area to bordering countries for predictions 
+study_region_adj <- countries_sf %>% 
+  st_filter(study_region_sf,  .predicate = st_intersects) %>%  
+  vect()
+
+study_region_adj_sf <- 
+  study_region_adj %>% 
+  st_as_sf()
+
+study_region_adj
+
+if (is.empty(study_region_adj) == T) {
+  study_region_adj <- study_region
+}
+
+# now import and cut (crop + mask) the variable maps to the extent of the modelling region:
+layers_cut <- terra::crop(layers,  study_region_adj, mask = TRUE)
+
+layers_cut_study <- terra::crop(layers_cut,  study_region, mask = TRUE)
+
+#plot(layers_cut)
+
+
+
+################################################################################
+### DATA THINNING 
+
+# thinning step 
+gridded_data_raw <- fuzzySim::gridRecords(rst = layers_cut_study$bio_1, pres.coords = presences, plot = TRUE)
+table(gridded_data_raw$presence)
+
+
+
+# extract presences and convert to sf
+thinned_data <- gridded_data_raw %>% 
+  filter(presence == 1) %>%  
+  sf::st_as_sf(coords = c("x", "y")) #%>% 
+# sf::st_set_crs(4326) # if done before the mask it creates problems
+
+
+################################################################################
+###  BUFFER AND BIAS LAYER SETUP ####
+
+#buffer <- (sum(expanse(study_region, "km")) / 12321) / 100
+
+# area of buffer ~ 200 cells around  each occurrence
+
+
+cords <- as.data.frame(crds(presences))
+
+hull_outer <- chull(cords$x, cords$y)
+
+extreme_points <- presences_sf[hull_outer, ]
+
+presences_calc_buffer <- extreme_points %>% 
+  st_as_sf(coords = c("x", "y"))
+
+
+max_distance <- presences_calc_buffer %>% 
+  st_distance() %>% 
+  max() %>% 
+  as.numeric() %>% 
+  as.data.frame() %>% 
+  rename(dist = ".") %>% 
+  mutate(buffer_size_0.05 = dist / 20, 
+         buffer_size_0.1 = dist / 10, 
+         buffer_size_0.5 = dist / 2)
+
+
+#buffer <- max_distance$dist
+
+buffer <- 200000
+
+
+
+#buffer <- sum(expanse(study_region_adj)) / 1000000 / 10
+
+# create buffer 
+# create mask and combine occurences to polygon
+mask <- sf::st_union(sf::st_buffer(thinned_data, buffer)) %>% 
+  st_set_crs(crs_proj) %>% 
+  st_as_sf() %>% 
+  st_convex_hull() %>% 
+  st_intersection(study_region_adj_sf) %>%  
+  vect() 
+
+
+if(sum(expanse(mask)) > sum(expanse(study_region))) {
+  mask <- study_region
+}
+
+if(sum(expanse(mask)) < sum(expanse(study_region)) / 100 ) {
+  
+  ext <- ext(study_region)
+  
+  # Determine buffer size (e.g., 1/10 of the width of the study region)
+  buffer <- ((ext$xmax - ext$xmin) / 100  + (ext$ymax - ext$ymin) / 100) / 2 
+  #buffer <- 100000
+  #buffer <- sum(expanse(study_region_adj)) / 1000000 / 10
+  
+  # create buffer 
+  # create mask and combine occurences to polygon
+  mask <- sf::st_union(sf::st_buffer(thinned_data, buffer)) %>% 
+    st_set_crs(crs_proj) %>% 
+    st_as_sf() %>% 
+    st_convex_hull() %>% 
+    st_intersection(study_region_adj_sf) %>%  
+    vect()
+}
+
+
+# crop to study region and bias layers 
+bias_background_raster_crop <- crop(bias_background_raster, study_region_adj, mask = T)
+
+background_mask <- terra::crop(bias_background_raster_crop, mask, mask = T, touches = F)
+
+
+
+# if buffered area to small use study region 
+if (!length(cells(background_mask)) > 10 * nrow(thinned_data)) {
+  mask <- study_region
+  background_mask <- terra::mask(bias_background_raster_crop, study_region)
+  
+}
+
+#  
+# make NA values on land to small value so they are sample for pseudo-absences
+extract_in_polygon <- terra::extract(background_mask, mask, cell = T) %>%
+  #filter(cell %in% cells_in_polygon) %>%
+  filter(is.na(collection_bias_10km2) | collection_bias_10km2 == 0)
+
+background_mask[extract_in_polygon$cell] <- 1e-100
+
+
+
+data <- gridded_data_raw %>% 
+  filter(presence == 1)  %>% 
+  st_as_sf(coords = c("x", "y")) %>% 
+  st_set_crs(crs(climate)) %>% 
+  mutate(x = st_coordinates(.)[,1], 
+         y = st_coordinates(.)[,2]) %>% 
+  dplyr::select(pr_ab = presence,x,y) %>% 
+  st_drop_geometry() %>% 
+  as.data.frame()
+
+
+
+################################################################################
+### MODEL SPECIFICATIONS
+
+buff_style <- "200km"
+n_occ <- c(10000)
+names(n_occ) <- c("10000")
+spatial <- "none"
+vars <- "pca"
+algorithm <- "pnp"
+
+
+
+#pca_variables_sel <- tidysdm::filter_collinear(crop(layers_cut_study, mask, mask = T), 
+#                                         method = "cor_caret", 
+#                                          cutoff = 0.7)
+
+print(vars)
+
+pca_climate <- correct_colinvar(terra::crop(climate,  study_region_adj, mask = TRUE), method = "pca")
+
+names(pca_climate$env_layer) <- paste0("climate_", names(pca_climate$env_layer))
+
+
+pca_soil <- correct_colinvar(terra::crop(soil,  study_region_adj, mask = TRUE), method = "pca")
+
+names(pca_soil$env_layer) <- paste0("soil_", names(pca_soil$env_layer))
+
+
+pca_terrain <- correct_colinvar(terra::crop(terrain,  study_region_adj, mask = TRUE), method = "pca")
+
+names(pca_terrain$env_layer) <- paste0("terrain_", names(pca_terrain$env_layer))
+print("pca done")
+
+
+
+
+msdm_spat <-   try(msdm_priori(data = data,
+                               x = "x",
+                               y = "y", 
+                               method = "cml", 
+                               layers_cut))
+#  try(rast(paste0(output_data_folder_msdm, my_species, "_msdm_kernel.tif")))
+
+if (spatial == "none") {
+  layers_env <- c(pca_climate$env_layer, pca_soil$env_layer, pca_terrain$env_layer) 
+} else {
+  layers_env <- c(pca_climate$env_layer, pca_soil$env_layer, pca_terrain$env_layer, msdm_spat) 
+}
+
+
+
+print("msdm done")
+
+print(paste0("modelling with: ", names(n_occ), " background points and ", spatial, 
+             " spatial predictor"))
+             
+             
+#layers_env_all <- correct_colinvar(terra::crop(layers,  study_region_adj, mask = TRUE), method = "pca" )
+
+
+#x <- layers_env_all$cumulative_variance %>% 
+ # as.tibble() %>% 
+  #filter(cvar > 0.5) %>% 
+  #slice_min(PC, n = 1)
+  
+# 
+# layers_env_all <- correct_colinvar(terra::crop(layers,  study_region_adj, mask = TRUE), method = c('vif', th = '15'))
+#layers_env <- subset(layers_env_all$env_layer, 1:x$PC)
+
+
+
+################################################################################
+### MODEL INIT
+
+
+layers_model_mask <- crop(layers_env, mask, mask = T)
+
+layers_model_mask_inv <- mask(layers_env, mask, inverse = T)
+
+
+
+backg_points_in <- flexsdm::sample_background(
+  data = data,
+  n = ceiling(n_occ * 0.75), #10*nrow(model_data)
+  x = "x",
+  y = "y",
+  method = "biased",
+  rlayer = layers_model_mask,
+  rbias = background_mask,
+  sp_name = NULL
+)
+
+
+backg_points_out <- sample_background(
+  data = data,
+  n = ceiling(n_occ * 0.25), #10*nrow(model_data)
+  x = "x",
+  y = "y",
+  method = "biased",
+  rlayer = layers_model_mask_inv,
+  rbias = bias_background_raster_crop,
+  sp_name = NULL
+)
+
+
+backg_points <- rbind(backg_points_in, backg_points_out)
+
+background_data <-
+  sdm_extract(
+    data = backg_points,
+    x = "x",
+    y = "y",
+    env_layer = layers_env
+  )
+
+
+background_data_used <- as.data.frame(background_data[, 4:ncol(background_data)])
+
+
+
+model_data <-
+  sdm_extract(
+    data = data,
+    x = "x",
+    y = "y",
+    env_layer = layers_env
+  )
+
+pres_data_used <- as.data.frame(model_data[, 4:ncol(model_data)])
+
+pres_sf <- gridded_data_raw %>%
+  filter(presence == 1)  %>%
+  st_as_sf(coords = c("x", "y"))
+
+
+env_data <- as.data.frame(layers_env, cells = T) %>% 
+  na.omit()
+
+env_data_used <- as.data.frame(layers_env, cells = T) %>% 
+  na.omit() %>% 
+  dplyr::select(-cell) %>% 
+  as.data.frame() 
+
+###########
+
+
+
+
+################################################################################
+### MODEL RUNNING
+
+max_model <- s4dm_model(presence = pres_data_used,
+                               background = background_data_used,
+                              ratio_method =  "maxnet", 
+                        proj_env = env_data_used, 
+                        raster_env = layers_env)
+                        
+                        print("maxent done")
+
+rulsif_model <- s4dm_model(presence = pres_data_used,
+                        background = background_data_used,
+                        ratio_method =  "rulsif", 
+                        proj_env = env_data_used, 
+                        raster_env = layers_env)
+                        
+                        print("rulsif done")
+
+rangeb_model <- s4dm_model(presence = pres_data_used,
+                           background = background_data_used,
+                       presence_method = "rangebagging",
+                       background_method = "rangebagging",                      
+                       proj_env = env_data_used, 
+                       raster_env = layers_env)
+                       
+                       print("rangebagging/rangebagging done")
+
+
+a <- tryCatch(pooled_modeval_ecospat(presence = pres_data_used,
+                       background = background_data_used,
+                       ratio_method = "maxnet"))
+                       
+                       print("maxent eval done")
+                              
+                              
+c <- tryCatch(pooled_modeval_ecospat(presence = pres_data_used,
+                       background = background_data_used,
+                       ratio_method = "rulsif"))
+                       
+                       print("rulsif eval done")
+
+
+if(nrow(pres_data_used) <=3 ) {
+  
+  b <- a
+  # Replace all numeric columns with NA
+  b[, 1:5] <- NA
+  
+  # Replace method value
+  b$method[b$method == "maxnet"] <- "rangebagging"
+  
+} else {
+    
+  b <- tryCatch(pooled_modeval_ecospat(presence = pres_data_used,
+                                       background = background_data_used,
+                                       presence_method = "rangebagging",
+                                       background_method = "rangebagging"))
+  }
+  
+                       print("rangebagging/rangebagging eval done")
+                         
+
+
+objs <- list(a, b, c)
+
+
+valid_objs <- objs[!sapply(objs, inherits, "try-error")]
+
+
+
+
+
+
+################################################################################
+### MODEL ENSEMBLE
+
+rasters <- c(max_model[[1]], rulsif_model[[1]], rangeb_model[[1]])
+
+
+
+rulsif_rangeb <- as.factor(app(c(rulsif_model[[1]], rangeb_model[[1]]), fun = "sum", na.rm = TRUE))
+rangeb_max <-as.factor(app(c(rangeb_model[[1]], max_model[[1]]), fun = "sum", na.rm = TRUE))
+max_rulsif <- as.factor(app(c(max_model[[1]], rulsif_model[[1]]), fun = "sum", na.rm = TRUE))
+
+
+total <- as.factor(app(rasters, fun = "sum", na.rm = TRUE))
+
+unique(values(total))
+majority_vote <- (ifel(total < 2, NaN, 1))
+
+pred_corrected <- as.factor(removing_patches(majority_vote, study_region, "flexsdm"))
+
+thresh <- max(values(pred_corrected), na.rm = T)
+
+pred_corrected <- (ifel(pred_corrected < thresh, NaN, 1))
+
+
+
+# bind to original raster 
+
+default_rast <- rast("/exports/csce/eddie/geos/groups/subsampling_sdm_gbif/data/10km2_modelling/default_raster_10km2.tif")
+
+pred_corrected_exd <- extend(pred_corrected, default_rast)
+
+
+species_coords <- as.data.frame(xyFromCell(pred_corrected_exd, 1:ncell(pred_corrected_exd)))
+species_coords$values <- as.numeric(values(pred_corrected_exd))
+row_col <- cellFromXY(pred_corrected_exd, species_coords[, c("x", "y")])
+species_coords$cell_id <- row_col
+
+table(species_coords$values)
+
+species_cells <- species_coords %>% 
+  filter(values == 1) %>% 
+  mutate(plant_name_id = my_species)
+
+species_presences <- cellFromXY(pred_corrected_exd, st_coordinates(presences_sf))
+
+print(paste0("Presences correct: ", 100*round(length(intersect(species_presences, species_cells$cell_id)) / nrow(data),3), "%"))
+
+
+raster_presence <-  pred_corrected_exd
+
+
+
+
+fwrite(species_cells, paste0(output_data_folder_pred, my_species,"_", buff_style, "_", vars,"_", algorithm, 
+                             "_predicted_cells.txt"))
+
+
+
+values(raster_presence) <- as.factor(values(raster_presence))
+values(pred_corrected) <- as.factor(values(pred_corrected))
+
+
+################################################################################
+### MODEL EVAL
+
+metrics_comb <- do.call(rbind, valid_objs)
+
+MESS <- tidysdm::extrapol_mess(env_data_used, rbind(pres_data_used, background_data_used))
+
+
+extrapolation <- as.data.frame(MESS)  %>% 
+  filter(mess < 0 )
+
+MESS[MESS >  0] <- NA
+
+
+metrics_comb$backg_points <- nrow(backg_points)
+metrics_comb$mess <-   nrow(extrapolation) / nrow(MESS) 
+
+metrics_comb$plant_name_id <- my_species
+metrics_comb$algorithm <- algorithm
+metrics_comb$buffer <- buff_style
+metrics_comb$buffer_size <- buffer
+metrics_comb$vars <- vars
+metrics_comb$specs <- paste0(names(n_occ),"_", spatial)
+metrics_comb$n_pres <- nrow(data)
+
+fwrite(metrics_comb, paste0(output_data_folder_eval, my_species,"_", buff_style, "_", vars,"_", algorithm, "_pnp_dr_eval.csv"))
+
+
+
+
+################################################################################
+### MODEL PLOTTING
+
+a <-  ggplot() + 
+  geom_spatvector(data = study_region_adj, aes(group = LEVEL3_COD), fill = "black", col = "white") +
+  geom_spatvector(data = study_region, aes(group = LEVEL3_COD), fill = "transparent", 
+                  col = "white", lwd = 0.5) +
+  geom_spatvector(data = mask, col = "blue", 
+                  fill = "transparent", lwd = 0.8) +
+  geom_spatraster(data = rasters) +
+  #scale_fill_continuous(na.value = "transparent") +
+
+  scale_fill_manual(na.value = "transparent", values = c("yellow", "darkorange")) +
+
+  
+  labs(fill="Presences", title = ) +
+  facet_wrap(~lyr) +
+  theme_bw()
+
+
+b <-  ggplot() + 
+  geom_spatvector(data = study_region_adj, aes(group = LEVEL3_COD), fill = "black", col = "white") +
+  geom_spatvector(data = study_region, aes(group = LEVEL3_COD), fill = "transparent", 
+                  col = "white", lwd = 0.5) +
+  geom_spatvector(data = mask, col = "blue", 
+                  fill = "transparent", lwd = 0.8) +
+  geom_spatraster(data = total) +
+  #scale_fill_continuous(na.value = "transparent") +
+
+  scale_fill_manual(na.value = "transparent", values = c("yellow", "darkorange", "red")) +
+
+  
+  labs(fill="Presences", title = ) +
+  facet_wrap(~lyr) +
+  theme_bw()
+
+
+
+c <- ggplot() + 
+  geom_spatvector(data = study_region_adj, aes(group = LEVEL3_COD), fill = "black", col = "white") +
+  geom_spatvector(data = study_region, aes(group = LEVEL3_COD), fill = "transparent", 
+                  col = "white", lwd = 0.5) +
+  scale_fill_manual(na.value = "transparent", values = c( "red")) +
+  geom_spatvector(data = mask, col = "blue", 
+                  fill = "transparent", lwd = 0.8) +
+  geom_spatvector(data = presences, col = "limegreen", 
+                  fill = "transparent") +
+  theme_bw()
+
+# 
+
+
+d <-  ggplot() +
+  geom_spatvector(data = study_region_adj, aes(group = LEVEL3_COD), fill = "black", col = "white") +
+  geom_spatvector(data = study_region, aes(group = LEVEL3_COD), fill = "transparent",
+                  col = "white", lwd = 0.5) +
+  #scale_fill_continuous(na.value = "transparent") +
+  geom_spatvector(data = mask, col = "blue",
+                  fill = "transparent", lwd = 0.8) +
+  scale_fill_manual(na.value = "transparent", values = c("red", "limegreen")) +
+  geom_spatraster(data = pred_corrected) +
+  labs(fill="Presences") +
+  facet_wrap(~lyr) +
+  theme_bw()
+
+
+
+e <-  ggplot() +
+  geom_spatvector(data = study_region_adj, aes(group = LEVEL3_COD), fill = "black", col = "white") +
+  geom_spatvector(data = study_region, aes(group = LEVEL3_COD), fill = "transparent",
+                  col = "white", lwd = 0.5) +
+  #scale_fill_continuous(na.value = "transparent") +
+  geom_spatvector(data = mask, col = "blue",
+                  fill = "transparent", lwd = 0.8) +
+  scale_fill_manual(na.value = "transparent", values = c("limegreen", "transparent")) +
+  geom_spatraster(data = raster_presence, maxcell = 57218253) +
+  
+  labs(fill="Presences") +
+  facet_wrap(~lyr) +
+  theme_bw()
+
+
+library(patchwork)
+full_maps_sdm <- (e + a) / (b + d + c)
+
+
+
+ggsave(paste0(output_data_folder_map, my_species, "_", algorithm, "_full_maps_", buff_style, "_", vars, "_", 
+              names(n_occ), spatial, "pca_rangebagging.png"), full_maps_sdm, 
+       width = 25, height = 12, units = "in", dpi = 600)
+
+
+
+
+################################################################################
+### CONT PREDS
+
+
+ensemble_pred_cont <- rowMeans(cbind(scale_to_01(values(rulsif_model[[2]])), scale_to_01(values(max_model[[2]])), scale_to_01(values(rangeb_model[[2]]))))
+ensemble_pred_cont_rast  <- layers_env[[1]] 
+values(ensemble_pred_cont_rast) <- ensemble_pred_cont
+
+  
+rast <- c(ensemble_pred_cont_rast)
+names(rast) <- c("pred_cont")
+
+pred_exd <- extend(rast, default_rast)
+
+
+species_coords <- as.data.frame(xyFromCell(pred_exd, 1:ncell(pred_exd)))
+species_coords$pred_cont <- as.numeric(values(pred_exd))
+row_col <- cellFromXY(pred_exd, species_coords[, c("x", "y")])
+species_coords$cell_id <- row_col
+
+species_cells_cont <- species_coords %>% 
+  filter(!is.na(pred_cont)) %>% 
+  mutate(plant_name_id = my_species) 
+  
+
+fwrite(species_cells_cont, paste0(output_data_folder_pred, my_species,"_", buff_style, "_", vars,"_", algorithm, "predicted_cont_cells.txt"))
+
+
+
